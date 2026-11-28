@@ -116,6 +116,27 @@ describe('Multi-tier statement parsing pipeline', () => {
     expect(out.holdings[0].asOfDate).toBe('2026-03-31');
   });
 
+  it('parses investment holdings snapshot CSV (Tier 1)', async () => {
+    const input = await readStatementBuffer(
+      'demat-holdings-01.csv',
+      loadSample('demat-holdings-01.csv')
+    );
+    const out = runParsingPipeline(input, {
+      importId: 'imp-5b',
+      config: DEFAULT_CONFIG,
+      savedTemplates: [],
+    });
+
+    expect(out.parserTier).toBe('tier1');
+    expect(out.importKind).toBe('holdings');
+    expect(out.holdings).toHaveLength(4);
+    expect(out.holdings[0].isin).toBe('INE000A01011');
+    expect(out.holdings[0].securityName).toBe('ACME TECHNOLOGIES LIMITED');
+    expect(out.holdings[0].quantity).toBe(100);
+    expect(out.holdings[0].unitPrice).toBe(350.5);
+    expect(out.holdings[0].marketValue).toBe(35050);
+  });
+
   it('rejects encrypted PDFs cleanly', async () => {
     const fakeEncrypted = new TextEncoder().encode('%PDF-1.4\n1 0 obj << /Encrypt 2 0 R >> endobj\n%%EOF');
     await expect(

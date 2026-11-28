@@ -3,6 +3,7 @@ import { findMatchingTemplate, parseWithTemplate } from './templateParser';
 import { depositSummaryParser } from './tier1/depositSummaryParser';
 import { detailedStatementParser } from './tier1/detailedStatementParser';
 import { holdingsPdfParser } from './tier1/holdingsPdfParser';
+import { holdingsTableParser } from './tier1/holdingsTableParser';
 import { monthlyCsvParser } from './tier1/monthlyCsvParser';
 import { heuristicParser } from './tier2/heuristicParser';
 import type { ParseContext, ParseOutput, StatementParser } from './types';
@@ -10,6 +11,7 @@ import type { ParseContext, ParseOutput, StatementParser } from './types';
 const TIER1_PARSERS: StatementParser[] = [
   depositSummaryParser,
   holdingsPdfParser,
+  holdingsTableParser,
   monthlyCsvParser,
   detailedStatementParser,
 ];
