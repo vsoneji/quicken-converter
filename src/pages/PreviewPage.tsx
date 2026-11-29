@@ -39,6 +39,7 @@ interface PreviewPageProps {
   onBulkToggleTransactions: (ids: string[], included: boolean) => void;
   onUpdateHolding: (holding: HoldingRecord) => void;
   onBulkToggleHoldings: (ids: string[], included: boolean) => void;
+  onBulkUpdateHoldingsDate: (asOfDate: string) => void;
   onOpenMapper: () => void;
   onStartNewImport: () => void;
   onToast: (msg: string) => void;
@@ -63,6 +64,7 @@ export function PreviewPage({
   onBulkToggleTransactions,
   onUpdateHolding,
   onBulkToggleHoldings,
+  onBulkUpdateHoldingsDate,
   onOpenMapper,
   onStartNewImport,
   onToast,
@@ -656,9 +658,9 @@ export function PreviewPage({
       {/* ==================== HOLDINGS SNAPSHOT WORKSPACE ==================== */}
       {activeImport.importKind === 'holdings' && (
         <div className="space-y-5">
-          {/* Investment Account & Export Mode */}
+          {/* Investment Account, Snapshot Date & Export Mode */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-4">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {importAccounts[0] && (
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">
@@ -705,6 +707,17 @@ export function PreviewPage({
                   </datalist>
                 </div>
               )}
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  Snapshot As-Of Date (applied to all holdings)
+                </label>
+                <input
+                  type="date"
+                  value={holdings[0]?.asOfDate ?? new Date().toISOString().slice(0, 10)}
+                  onChange={(e) => onBulkUpdateHoldingsDate(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-md text-xs font-mono bg-slate-950 border border-slate-700 text-slate-100 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
               <div>
                 <label className="block text-xs text-slate-400 mb-1">Holdings QIF Export Mode</label>
                 <select

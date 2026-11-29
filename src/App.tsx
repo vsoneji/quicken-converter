@@ -267,6 +267,19 @@ export function App() {
     await Promise.all(updated.map((h) => updateHolding(h)));
   };
 
+  const handleBulkUpdateHoldingsDate = async (asOfDate: string) => {
+    if (!asOfDate) return;
+    const updated: HoldingRecord[] = [];
+    setHoldings((prev) =>
+      prev.map((h) => {
+        const next = { ...h, asOfDate };
+        updated.push(next);
+        return next;
+      })
+    );
+    await Promise.all(updated.map((h) => updateHolding(h)));
+  };
+
   const navBtnClass = (v: ViewName) =>
     `px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
       view === v
@@ -372,6 +385,7 @@ export function App() {
             onBulkToggleTransactions={handleBulkToggleTransactions}
             onUpdateHolding={handleUpdateHolding}
             onBulkToggleHoldings={handleBulkToggleHoldings}
+            onBulkUpdateHoldingsDate={handleBulkUpdateHoldingsDate}
             onOpenMapper={() => setView('mapper')}
             onStartNewImport={handleStartNewImport}
             onToast={showToast}
