@@ -42,16 +42,36 @@ Provide a dedicated global **Config** screen accessible from the main navigation
   - **Export Backup (`.json`)**: Downloads a portable JSON snapshot of the user's global Config, saved Account Mappings, and saved Column-Mapping Templates (never includes staged transaction data).
   - **Import Backup (`.json`)**: Validates and restores settings, account mappings, and templates from a previously exported JSON file (useful across browsers/devices or after clearing browser data).
 
-### 3.2 Single-File Upload & Import Lifecycle
-- **Single-File-at-a-Time**: Support dragging and dropping or selecting **one file at a time** (`.csv`, `.xls`, `.xlsx`, or `.pdf`, case-insensitive) to avoid mixing incompatible input formats in a single import session.
+### 3.2 Multi-File Upload, Compatibility Checks & Import Lifecycle
+- **Bulk & Incremental Upload**:
+  - Users can drag-and-drop or select **one or more files at once** (`.csv`, `.xls`, `.xlsx`, or unencrypted `.pdf`, case-insensitive) on the Upload screen.
+  - Users can also **add more files** incrementally during an active **Transactions** Preview session (via an **"Add Files"** button or dropping additional files onto the workspace) without losing existing edits.
+- **Same-Account Anchor & Compatibility Rules**:
+  - The workspace assumes all uploaded files in a session target the **same destination Quicken account**.
+  - The **first successfully parsed file** establishes the session's **anchor baseline** (`importKind`, account-number presence & normalized account identity, and single- vs. multi-account cardinality).
+  - Each subsequent file (in the initial bulk drop or added later) is checked against the anchor file:
+    - **Cross-format allowed**: Different file extensions (e.g., `.csv` + `.xls` + `.pdf`) are **accepted** as long as their content is compatible (`importKind === 'transactions'` and matching account rule).
+    - **All-or-None Account Number Rule**: Either **all** files must have the **same detected account number** (normalized last 4 digits), OR **all** files must have **no detectable account number**. Mixing a file with an account number and a file without one is rejected.
+    - **Holdings Snapshots (Single-File Only)**: Investment/Demat holdings snapshots (`importKind === 'holdings'`) are processed **one file at a time only**; any additional file in the drop or added later is rejected as incompatible.
+    - **Multi-Account Mismatch**: If the anchor file is single-account and a subsequent file contains multiple accounts (or vice versa), the subsequent file is rejected as incompatible.
+    - **Exact Duplicate Files**: Files matching the SHA-256 hash of an already-loaded file are rejected as duplicates.
+    - **No Auto-Correction**: Incompatible or duplicate files are **not** merged or coerced — they are listed in a clear **Incompatible / Skipped Files** panel with the exact mismatch reason so the user can sort them out manually.
+- **Automatic Cross-File Deduplication**:
+  - When multiple compatible transaction files have overlapping date ranges, duplicate transactions across different files (matching `txDate`, `amount`, and normalized remarks/ref, using occurrence-aware matching so legitimate identical transactions *within* the same file are preserved) are **deduplicated automatically**.
+  - Deduplicated rows are **not** shown in the Preview transaction table (recorded only in **Skipped Rows** diagnostics with a summary count).
+  - Combined transactions are sorted chronologically by date; advisory balance-continuity checks run **per file** so gaps between non-contiguous statements do not produce false warnings.
+- **Bulk Drop with Unmapped (Tier 3) Anchor File**:
+  - If the first file in a bulk drop requires manual Column Mapping (`needs_mapping`), the UI opens the Column Mapper for File 1 first; once mapped, the remaining queued files from that drop are automatically parsed using the same mapping (and any that do not match are flagged as incompatible).
+- **Loaded Files Summary & Reset**:
+  - Display a compact list of accepted files (filename, format, date range, transaction count) alongside any rejected/incompatible files.
+  - To simplify state management, individual file removal is **not** supported — users either add compatible files or click **"Start a New Import"** to start over.
 - **Input Guardrails & PDF Rejection Rules**:
   - **Encrypted PDFs**: PDFs are expected to be unencrypted; encrypted/password-protected PDFs are rejected immediately with a clear, actionable error message.
   - **Scanned (Image-Only) PDFs**: PDFs with zero extractable text items are detected and rejected with a clear message explaining that OCR is not supported offline.
   - **File Size Guardrail**: Warn or guard against oversized files (e.g., > 25 MB) and handle empty/corrupted files gracefully without crashing.
-- **File Status & Summary**: Display the loaded filename, file size, detected document format/parser tier, parsing status (`Parsed`, `Needs Mapping`, `No Transactions`, `Warning`, `Error`), detected account(s), date range, and transaction or holdings count.
 - **Start a New Import**:
   - Provide a prominent **"Start a New Import"** action in the workspace header.
-  - Clicking it clears the active import's staged file, transactions, holdings, and skipped-row diagnostics from IndexedDB and returns the user to the clean upload screen.
+  - Clicking it clears the active session's staged files, transactions, holdings, and skipped-row diagnostics from IndexedDB and returns the user to the clean upload screen.
   - **Preserved Data**: Global Config settings, saved Account Mappings, and saved Column-Mapping Templates remain persisted across imports.
 - **Workspace Persistence (Nice-to-Have)**:
   - Because intermediate data is staged locally in IndexedDB, refreshing the page or reopening the browser tab automatically restores the in-progress import until the user explicitly clicks **"Start a New Import"**.
@@ -102,8 +122,8 @@ Before exporting, users must have a clear, interactive preview of the imported f
   - For each detected account, allow editing the **Quicken Account Name** and **Quicken Account Type** (`Bank`, `CCard`, `Cash`, `Invst`, `Oth A`, `Oth L`).
   - Persist account mappings in IndexedDB so future imports for the same account identifier auto-populate the user's preferred Quicken account name and type.
 - **Transaction Preview Table** *(for bank/card statements)*:
-  - Filter by Account (when multiple accounts exist), Date Range, Transaction Type (Deposit / Withdrawal), Search query (Payee/Memo/Ref), and Status (Included / Excluded).
-  - Sort by Date, Amount, or Payee.
+  - Filter by Account (when multiple accounts exist), **Source File** (when multiple files are loaded), Date Range, Transaction Type (Deposit / Withdrawal), Search query (Payee/Memo/Ref), and Status (Included / Excluded).
+  - Sort by Date, Amount, Payee, or Source File.
   - Checkbox selection to include/exclude individual transactions (or bulk include/exclude).
   - Inline editing for Payee, Memo, Category, Check/Ref Number, and Cleared Status.
 - **Holdings Preview Table** *(for investment holdings snapshots)*:
@@ -204,11 +224,11 @@ MISIN: INE000A01011
 
 Intermediate and configuration data is stored locally in IndexedDB (never transmitted externally):
 
-- **`active_import`**: `id`, `filename`, `file_type` (`csv|xls|xlsx|pdf`), `import_kind` (`transactions|holdings|summary_only`), `detected_format`, `parser_tier`, `status`, `summary_json`, `uploaded_at` *(holds the single currently loaded file; cleared on "Start a New Import")*
+- **`active_import`**: `id`, `import_kind` (`transactions|holdings|summary_only`), `anchor_file_id`, `anchor_has_account_number`, `anchor_account_key`, `account_ids`, `deduped_count`, `files[]` (`fileId`, `filename`, `fileSize`, `fileHash`, `fileType`, `detectedFormat`, `parserTier`, `status: accepted|rejected`, `rejectionReason?`, `rowCount`, `dateRange?`, `uploadedAt`), `summary_json`, `uploaded_at` *(holds the active multi-file session; cleared on "Start a New Import")*
 - **`accounts`**: `id`, `account_key` (normalized source account identifier), `account_number_masked`, `detected_type`, `currency`, `quicken_name`, `quicken_type`, `created_at`, `updated_at` *(persisted across imports; included in JSON backup/restore)*
-- **`transactions`**: `id`, `import_id`, `account_id`, `row_index`, `tx_date` (`YYYY-MM-DD`), `value_date`, `amount`, `balance`, `mode`, `cheque_number`, `raw_remarks`, `payee`, `memo`, `category`, `cleared_status`, `is_included`, `warnings_json` *(cleared on "Start a New Import")*
-- **`holdings`**: `id`, `import_id`, `account_id`, `isin`, `security_name`, `quantity`, `unit_price`, `market_value`, `as_of_date`, `is_included` *(for investment holdings snapshot imports; cleared on "Start a New Import")*
-- **`skipped_rows`**: `id`, `import_id`, `row_index`, `reason`, `raw_content` *(for parser transparency in the preview UI; cleared on "Start a New Import")*
+- **`transactions`**: `id`, `import_id`, `file_id`, `source_filename`, `account_id`, `row_index`, `tx_date` (`YYYY-MM-DD`), `value_date`, `amount`, `balance`, `mode`, `cheque_number`, `raw_remarks`, `payee`, `memo`, `category`, `cleared_status`, `is_included`, `warnings_json` *(cleared on "Start a New Import")*
+- **`holdings`**: `id`, `import_id`, `file_id`, `account_id`, `isin`, `security_name`, `quantity`, `unit_price`, `market_value`, `as_of_date`, `is_included` *(for investment holdings snapshot imports; cleared on "Start a New Import")*
+- **`skipped_rows`**: `id`, `import_id`, `file_id`, `row_index`, `reason`, `raw_content` *(for parser transparency in the preview UI; cleared on "Start a New Import")*
 - **`mapping_templates`**: `id`, `name`, `header_signature`, `header_row_index`, `column_map_json`, `amount_mode`, `invert_sign`, `date_format`, `skip_patterns_json`, `created_at`, `updated_at` *(persisted user-defined column-mapping templates; included in JSON backup/restore)*
 - **`settings`**: `key`, `value` *(persisted global Config: currency, QIF date format, default input date order, include `!Account` header, default cleared status, line endings; included in JSON backup/restore)*
 
@@ -230,4 +250,4 @@ Intermediate and configuration data is stored locally in IndexedDB (never transm
 - **Extensibility**:
   - Parser architecture uses the priority-ordered pipeline (User-Saved Templates → Tier 1 Plug-in `StatementParser` modules → Tier 2 Generic Heuristic Parser → Tier 3 Interactive Column Mapper), ensuring the app is never locked into a single institution or static template.
 - **Testability**:
-  - Automated unit and integration tests (Vitest) covering CSV, XLS, XLSX, and PDF parsing, encoding/BOM handling, ambiguous date disambiguation, extraneous-row stripping, split vs. signed amount normalization, multi-account selection, custom mapping templates, holdings snapshots, JSON backup/restore, and round-trip QIF validation using anonymized test fixtures.
+  - Automated unit and integration tests (Vitest) covering CSV, XLS, XLSX, and PDF parsing, encoding/BOM handling, ambiguous date disambiguation, extraneous-row stripping, split vs. signed amount normalization, multi-file compatibility checks (cross-format, all-or-none account number, holdings single-file limit, multi-account rejection, automatic cross-file deduplication, Tier 3 bulk-queue mapping), multi-account selection, custom mapping templates, holdings snapshots, JSON backup/restore, and round-trip QIF validation using anonymized test fixtures.

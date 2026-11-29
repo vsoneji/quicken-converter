@@ -8,7 +8,7 @@ interface UploadPageProps {
   config: AppConfig;
   isLoading: boolean;
   errorMessage: string | null;
-  onFileSelected: (file: File) => void;
+  onFilesSelected: (files: File[]) => void;
   onOpenConfig: () => void;
 }
 
@@ -16,32 +16,34 @@ export function UploadPage({
   config,
   isLoading,
   errorMessage,
-  onFileSelected,
+  onFilesSelected,
   onOpenConfig,
 }: UploadPageProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [sizeWarning, setSizeWarning] = useState<string | null>(null);
 
-  const handleFile = (file: File | undefined) => {
-    if (!file) return;
-    if (file.size > MAX_RECOMMENDED_FILE_BYTES) {
+  const handleFiles = (fileList: FileList | null | undefined) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    const largeFiles = files.filter((f) => f.size > MAX_RECOMMENDED_FILE_BYTES);
+    if (largeFiles.length > 0) {
       setSizeWarning(
-        `Large file detected (${formatBytes(file.size)}). Processing runs in browser memory and may take a moment.`
+        `Large file detected (${largeFiles.map((f) => `${f.name}: ${formatBytes(f.size)}`).join(', ')}). Processing runs in browser memory and may take a moment.`
       );
     } else {
       setSizeWarning(null);
     }
-    onFileSelected(file);
+    onFilesSelected(files);
   };
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-lg font-semibold text-slate-100">Import Financial Statement</h2>
+          <h2 className="text-lg font-semibold text-slate-100">Import Financial Statements</h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Drop or browse one file at a time (<code>.csv</code>, <code>.xls</code>, <code>.xlsx</code>, or unencrypted <code>.pdf</code>).
+            Drop or browse one or more files (<code>.csv</code>, <code>.xls</code>, <code>.xlsx</code>, or unencrypted <code>.pdf</code>) for the same Quicken account.
           </p>
         </div>
         <button
@@ -82,8 +84,7 @@ export function UploadPage({
         onDrop={(e) => {
           e.preventDefault();
           setIsDragging(false);
-          const file = e.dataTransfer.files?.[0];
-          handleFile(file);
+          handleFiles(e.dataTransfer.files);
         }}
         className={`rounded-2xl border-2 border-dashed p-12 text-center transition space-y-4 ${
           isDragging
@@ -96,7 +97,7 @@ export function UploadPage({
         </div>
         <div className="space-y-1">
           <p className="text-sm font-semibold text-slate-100">
-            {isLoading ? 'Parsing statement locally…' : 'Drag & drop a single statement file here'}
+            {isLoading ? 'Parsing statement(s) locally…' : 'Drag & drop one or more statement files here'}
           </p>
           <p className="text-xs text-slate-400">
             Supports <code>.CSV</code>, <code>.XLS</code> (BIFF8), <code>.XLSX</code>, and unencrypted text-based <code>.PDF</code>
@@ -106,10 +107,11 @@ export function UploadPage({
         <input
           ref={inputRef}
           type="file"
+          multiple
           accept=".csv,.xls,.xlsx,.pdf"
           className="hidden"
           onChange={(e) => {
-            handleFile(e.target.files?.[0]);
+            handleFiles(e.target.files);
             e.target.value = '';
           }}
         />
@@ -120,12 +122,12 @@ export function UploadPage({
             onClick={() => inputRef.current?.click()}
             className="px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
           >
-            {isLoading ? 'Processing…' : 'Browse Local File…'}
+            {isLoading ? 'Processing…' : 'Browse Local File(s)…'}
           </button>
         </div>
 
         <p className="text-xs text-slate-500 pt-2">
-          Single-file mode prevents mixing incompatible statement formats in one import.
+          Multi-file uploads merge compatible statements for the same account and auto-deduplicate overlapping rows. Holdings snapshots are processed one file at a time.
         </p>
       </div>
 
@@ -134,9 +136,9 @@ export function UploadPage({
         <div className="p-4 rounded-xl bg-slate-900 border border-slate-800 flex items-start gap-3">
           <FileSpreadsheet className="w-5 h-5 text-indigo-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
-            <h3 className="text-xs font-semibold text-slate-200">3-Tier Intelligent Parsing</h3>
+            <h3 className="text-xs font-semibold text-slate-200">Multi-File Compatibility &amp; Auto-Dedup</h3>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Automatically checks your saved templates first, then built-in parsers (noisy CSVs, detailed spreadsheets, bank &amp; holdings PDFs), then generic heuristics — or opens the Column Mapper for unknown layouts.
+              Drop monthly or yearly statements together (even across .csv, .xls, and .pdf for the same account). Incompatible files are flagged clearly without corrupting your import, and overlapping transactions are deduplicated automatically.
             </p>
           </div>
         </div>

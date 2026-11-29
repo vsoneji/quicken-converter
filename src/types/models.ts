@@ -65,6 +65,8 @@ export interface AccountRecord {
 export interface TransactionRecord {
   id: string;
   importId: string;
+  fileId?: string;
+  sourceFilename?: string;
   accountId: string;
   rowIndex: number;
   txDate: string; // YYYY-MM-DD
@@ -85,6 +87,7 @@ export interface TransactionRecord {
 export interface HoldingRecord {
   id: string;
   importId: string;
+  fileId?: string;
   accountId: string;
   isin: string;
   securityName: string;
@@ -98,6 +101,8 @@ export interface HoldingRecord {
 export interface SkippedRowRecord {
   id: string;
   importId: string;
+  fileId?: string;
+  sourceFilename?: string;
   rowIndex: number;
   reason: string;
   rawContent: string;
@@ -150,9 +155,26 @@ export interface SummaryTableData {
   rows: string[][];
 }
 
+export interface ImportedFileSummary {
+  fileId: string;
+  filename: string;
+  fileSize: number;
+  fileHash: string;
+  fileType: SupportedFileType;
+  detectedFormat: string;
+  parserTier: ParserTier;
+  status: 'accepted' | 'rejected';
+  rejectionReason?: string;
+  isAnchor: boolean;
+  rowCount: number;
+  dedupedCount?: number;
+  dateRange?: { min: string; max: string };
+  uploadedAt: string;
+}
+
 export interface ActiveImport {
   id: string;
-  filename: string;
+  filename: string; // anchor filename (kept for compatibility)
   fileSize: number;
   fileType: SupportedFileType;
   importKind: ImportKind;
@@ -160,6 +182,11 @@ export interface ActiveImport {
   parserTier: ParserTier;
   status: ImportStatus;
   accountIds: string[];
+  anchorHasAccountNumber?: boolean;
+  anchorAccountKey?: string;
+  anchorAccountCount?: number;
+  dedupedCount?: number;
+  files?: ImportedFileSummary[];
   warnings: string[];
   summaryTable?: SummaryTableData;
   rawSheets?: RawSheet[];

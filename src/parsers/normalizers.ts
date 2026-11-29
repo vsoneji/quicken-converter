@@ -261,6 +261,11 @@ export function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export function hasDetectedAccountNumber(rawAccountNum: string): boolean {
+  const digits = rawAccountNum.replace(/\D/g, '');
+  return digits.length >= 4;
+}
+
 export function buildNormalizedAccountKey(
   kind: 'BANK' | 'INVST',
   rawAccountNum: string,
