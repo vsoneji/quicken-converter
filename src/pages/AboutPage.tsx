@@ -29,8 +29,8 @@ export function AboutPage({ onGetStarted }: AboutPageProps) {
           {[
             {
               step: '1',
-              title: 'Upload One Statement',
-              desc: 'Drop a single .csv, .xls, .xlsx, or unencrypted .pdf file at a time to avoid mixing incompatible formats.',
+              title: 'Upload Statement(s)',
+              desc: 'Drop one or more .csv, .xls, .xlsx, or unencrypted .pdf files for the same Quicken account (or add more files during preview).',
             },
             {
               step: '2',

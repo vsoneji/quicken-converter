@@ -30,13 +30,19 @@ export const monthlyCsvParser: StatementParser = {
     const rows = input.sheets[0].rows;
     let hasHeader = false;
     let hasBanner = false;
+    let hasSummary = false;
+    let hasAccountDetails = false;
     for (let i = 0; i < rows.length; i++) {
       if (isMonthlyHeaderRow(rows[i])) hasHeader = true;
       const line = rows[i].join(' ');
       if (/statement of transactions in/i.test(line)) hasBanner = true;
+      if (/statement summary for customer id/i.test(line)) hasSummary = true;
+      if (/account details\s*-|account related other information/i.test(line)) hasAccountDetails = true;
     }
     if (hasHeader && hasBanner) return 0.96;
     if (hasHeader) return 0.85;
+    // Monthly statement with zero transactions in the period (no transaction table block)
+    if (hasSummary && hasAccountDetails) return 0.9;
     return 0;
   },
 
@@ -191,6 +197,48 @@ export const monthlyCsvParser: StatementParser = {
       i = j;
     }
 
+    // If no transaction block was present (0-transaction monthly statement), still extract the account
+    // from ACCOUNT DETAILS or Account Related Other Information so multi-file matching works cleanly
+    if (accounts.length === 0) {
+      let accountNum = '';
+      let accountType = 'Savings';
+      let currency = ctx.config.currency;
+
+      for (let k = 0; k < rows.length; k++) {
+        const line = rows[k].join(' ');
+        const currMatch = /ACCOUNT DETAILS\s*-\s*(INR|USD|EUR|GBP)/i.exec(line);
+        if (currMatch) currency = currMatch[1].toUpperCase();
+
+        const acctDetailMatch = /(Savings\s*-\s*(?:NRE|NRO)|Savings|Current)[^,]*A\/c\s+([X*\d]{4,})/i.exec(line);
+        if (acctDetailMatch) {
+          accountType = acctDetailMatch[1].trim();
+          accountNum = acctDetailMatch[2].trim();
+          break;
+        }
+        const otherInfoRow = rows[k].map((c) => c.trim());
+        if (
+          otherInfoRow.length >= 2 &&
+          /^(Savings|Current)/i.test(otherInfoRow[0]) &&
+          /^[X*\d]{6,}$/i.test(otherInfoRow[1])
+        ) {
+          accountType = otherInfoRow[0];
+          accountNum = otherInfoRow[1];
+        }
+      }
+
+      if (accountNum) {
+        accounts.push({
+          id: makeId('acc'),
+          accountKey: buildNormalizedAccountKey('BANK', accountNum, `${accountType}-${accountNum}`),
+          accountNumberMasked: accountNum,
+          detectedType: accountType,
+          currency,
+          defaultQuickenName: `${accountType} (${accountNum.slice(-4)})`,
+          defaultQuickenType: 'Bank',
+        });
+      }
+    }
+
     if (boilerplateSkippedCount > 40) {
       skippedRows.push({
         id: makeId('skip'),
@@ -204,7 +252,7 @@ export const monthlyCsvParser: StatementParser = {
     checkBalanceContinuity(transactions);
 
     return {
-      importKind: transactions.length > 0 ? 'transactions' : 'summary_only',
+      importKind: accounts.length > 0 ? 'transactions' : 'summary_only',
       detectedFormat: 'Monthly Statement CSV',
       parserTier: 'tier1',
       status: transactions.length > 0 ? 'parsed' : 'no_transactions',
@@ -212,7 +260,10 @@ export const monthlyCsvParser: StatementParser = {
       transactions,
       holdings: [],
       skippedRows,
-      warnings,
+      warnings:
+        transactions.length === 0 && accounts.length > 0
+          ? ['No transactions recorded in this statement period.']
+          : warnings,
     };
   },
 };

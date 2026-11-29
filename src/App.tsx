@@ -6,15 +6,25 @@ import {
   type ActiveImport,
   type AppConfig,
   type HoldingRecord,
+  type ImportedFileSummary,
   type MappingTemplate,
   type ParsedFileInput,
   type SkippedRowRecord,
   type TransactionRecord,
 } from './types/models';
-import { readStatementBuffer } from './readers';
+import { detectFileType, readStatementBuffer } from './readers';
 import { runParsingPipeline } from './parsers/pipeline';
-import { parseWithTemplate } from './parsers/templateParser';
+import { findMatchingTemplate, parseWithTemplate } from './parsers/templateParser';
 import { makeId } from './parsers/normalizers';
+import {
+  buildRejectedFileSummary,
+  checkFileCompatibility,
+  computeBufferHash,
+  computeDateRange,
+  extractAnchorProfileFromOutput,
+  mergeTransactionsWithDedup,
+  type AnchorProfile,
+} from './parsers/batchMerger';
 import type { ParseOutput } from './parsers/types';
 import {
   clearActiveWorkspace,
@@ -48,6 +58,7 @@ export function App() {
   const [transactions, setTransactions] = useState<TransactionRecord[]>([]);
   const [holdings, setHoldings] = useState<HoldingRecord[]>([]);
   const [skippedRows, setSkippedRows] = useState<SkippedRowRecord[]>([]);
+  const [pendingBatchFiles, setPendingBatchFiles] = useState<File[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -56,7 +67,7 @@ export function App() {
     setToast(msg);
     window.setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
-    }, 3000);
+    }, 3500);
   };
 
   // Hydrate persisted config, accounts, templates, and active workspace from IndexedDB
@@ -85,12 +96,221 @@ export function App() {
     });
   }, []);
 
-  const persistParseOutput = async (
+  /**
+   * Append subsequent files onto an already-established anchor workspace.
+   */
+  const appendFilesToWorkspace = async (
+    baseImport: ActiveImport,
+    baseTransactions: TransactionRecord[],
+    baseHoldings: HoldingRecord[],
+    baseSkipped: SkippedRowRecord[],
+    extraFiles: File[],
+    availableTemplates: MappingTemplate[],
+    forcedTemplate?: MappingTemplate
+  ) => {
+    let currImport: ActiveImport = {
+      ...baseImport,
+      files: [...(baseImport.files ?? [])],
+      dedupedCount: baseImport.dedupedCount ?? 0,
+    };
+    let currTxs = [...baseTransactions];
+    let currSkipped = [...baseSkipped];
+
+    const existingHashes = new Set((currImport.files ?? []).map((f) => f.fileHash));
+    const anchor: AnchorProfile = {
+      importKind: currImport.importKind,
+      hasAccountNumber: currImport.anchorHasAccountNumber ?? false,
+      accountKey: currImport.anchorAccountKey ?? '',
+      accountCount: currImport.anchorAccountCount ?? currImport.accountIds.length,
+      existingFileHashes: existingHashes,
+    };
+
+    let acceptedFilesCount = 0;
+    let rejectedFilesCount = 0;
+    let addedTxTotal = 0;
+    let addedDedupTotal = 0;
+
+    for (const file of extraFiles) {
+      const fallbackType = detectFileType(file.name) ?? 'csv';
+      let buffer: ArrayBuffer;
+      let fileHash: string;
+      try {
+        buffer = await file.arrayBuffer();
+        fileHash = await computeBufferHash(buffer);
+      } catch (err: unknown) {
+        currImport.files!.push(
+          buildRejectedFileSummary({
+            filename: file.name,
+            fileSize: file.size,
+            fileHash: `err-${Date.now()}-${Math.random()}`,
+            fileType: fallbackType,
+            reason: (err as Error).message || 'Could not read file',
+          })
+        );
+        rejectedFilesCount++;
+        continue;
+      }
+
+      if (existingHashes.has(fileHash)) {
+        currImport.files!.push(
+          buildRejectedFileSummary({
+            filename: file.name,
+            fileSize: file.size,
+            fileHash,
+            fileType: fallbackType,
+            reason: 'Duplicate file (already loaded in this import)',
+          })
+        );
+        rejectedFilesCount++;
+        continue;
+      }
+
+      let parsedInput: ParsedFileInput;
+      try {
+        parsedInput = await readStatementBuffer(file.name, buffer);
+      } catch (err: unknown) {
+        currImport.files!.push(
+          buildRejectedFileSummary({
+            filename: file.name,
+            fileSize: file.size,
+            fileHash,
+            fileType: fallbackType,
+            reason: (err as Error).message || 'Failed to parse file',
+          })
+        );
+        rejectedFilesCount++;
+        continue;
+      }
+
+      let output: ParseOutput;
+      if (forcedTemplate) {
+        const matched = findMatchingTemplate(parsedInput, [forcedTemplate]);
+        if (!matched) {
+          currImport.files!.push(
+            buildRejectedFileSummary({
+              filename: file.name,
+              fileSize: file.size,
+              fileHash,
+              fileType: parsedInput.fileType,
+              reason: `Header columns do not match the mapped template "${forcedTemplate.name}"`,
+            })
+          );
+          rejectedFilesCount++;
+          continue;
+        }
+        output = parseWithTemplate(
+          parsedInput,
+          forcedTemplate,
+          { importId: currImport.id, config, savedTemplates: availableTemplates },
+          matched.sheetIndex,
+          matched.headerRowIndex
+        );
+      } else {
+        output = runParsingPipeline(parsedInput, {
+          importId: currImport.id,
+          config,
+          savedTemplates: availableTemplates,
+        });
+      }
+
+      const compat = checkFileCompatibility(anchor, fileHash, output);
+      if (!compat.compatible) {
+        currImport.files!.push(
+          buildRejectedFileSummary({
+            filename: file.name,
+            fileSize: file.size,
+            fileHash,
+            fileType: parsedInput.fileType,
+            detectedFormat: output.detectedFormat,
+            parserTier: output.parserTier,
+            reason: compat.reason,
+          })
+        );
+        rejectedFilesCount++;
+        continue;
+      }
+
+      // Compatible! Map incoming transactions onto the anchor's persisted accountId(s)
+      const fileId = makeId('file');
+      const targetAccountId = currImport.accountIds[0];
+      const remappedIncoming = output.transactions.map((t) => ({
+        ...t,
+        importId: currImport.id,
+        accountId: targetAccountId ?? t.accountId,
+        fileId,
+        sourceFilename: file.name,
+      }));
+
+      const mergeRes = mergeTransactionsWithDedup(
+        currTxs,
+        remappedIncoming,
+        currImport.id,
+        fileId,
+        file.name
+      );
+
+      currTxs = mergeRes.merged;
+      const taggedSkipped = output.skippedRows.map((s) => ({
+        ...s,
+        importId: currImport.id,
+        fileId,
+        sourceFilename: file.name,
+      }));
+      currSkipped = [...currSkipped, ...taggedSkipped, ...mergeRes.dedupSkippedRows];
+
+      const summary: ImportedFileSummary = {
+        fileId,
+        filename: file.name,
+        fileSize: file.size,
+        fileHash,
+        fileType: parsedInput.fileType,
+        detectedFormat: output.detectedFormat,
+        parserTier: output.parserTier,
+        status: 'accepted',
+        isAnchor: false,
+        rowCount: mergeRes.addedCount,
+        dedupedCount: mergeRes.dedupedCount,
+        dateRange: computeDateRange(remappedIncoming),
+        uploadedAt: new Date().toISOString(),
+      };
+
+      currImport.files!.push(summary);
+      currImport.dedupedCount = (currImport.dedupedCount ?? 0) + mergeRes.dedupedCount;
+      existingHashes.add(fileHash);
+      acceptedFilesCount++;
+      addedTxTotal += mergeRes.addedCount;
+      addedDedupTotal += mergeRes.dedupedCount;
+    }
+
+    await saveActiveWorkspace({
+      activeImport: currImport,
+      transactions: currTxs,
+      holdings: baseHoldings,
+      skippedRows: currSkipped,
+    });
+
+    setActiveImport(currImport);
+    setTransactions(currTxs);
+    setHoldings(baseHoldings);
+    setSkippedRows(currSkipped);
+
+    return { acceptedFilesCount, rejectedFilesCount, addedTxTotal, addedDedupTotal };
+  };
+
+  /**
+   * Persist the anchor (first) file and optionally process remaining files in the same batch.
+   */
+  const persistAnchorAndBatch = async (
     parsedInput: ParsedFileInput,
+    anchorHash: string,
     importId: string,
-    output: ParseOutput
+    output: ParseOutput,
+    remainingFiles: File[],
+    availableTemplates: MappingTemplate[],
+    forcedTemplateForRemaining?: MappingTemplate
   ) => {
     const now = new Date().toISOString();
+    const anchorFileId = makeId('file');
     const idRemap = new Map<string, string>();
     const persistedAccountIds: string[] = [];
 
@@ -110,14 +330,43 @@ export function App() {
       persistedAccountIds.push(saved.id);
     }
 
-    const mappedTxs = output.transactions.map((t) => ({
-      ...t,
-      accountId: idRemap.get(t.accountId) ?? t.accountId,
-    }));
+    const mappedTxs = output.transactions
+      .map((t) => ({
+        ...t,
+        accountId: idRemap.get(t.accountId) ?? t.accountId,
+        fileId: anchorFileId,
+        sourceFilename: parsedInput.filename,
+      }))
+      .sort((a, b) => a.txDate.localeCompare(b.txDate) || a.rowIndex - b.rowIndex);
+
     const mappedHoldings = output.holdings.map((h) => ({
       ...h,
       accountId: idRemap.get(h.accountId) ?? h.accountId,
+      fileId: anchorFileId,
     }));
+
+    const taggedSkipped = output.skippedRows.map((s) => ({
+      ...s,
+      fileId: anchorFileId,
+      sourceFilename: parsedInput.filename,
+    }));
+
+    const anchorProfile = extractAnchorProfileFromOutput(output);
+    const anchorFileSummary: ImportedFileSummary = {
+      fileId: anchorFileId,
+      filename: parsedInput.filename,
+      fileSize: parsedInput.fileSize,
+      fileHash: anchorHash,
+      fileType: parsedInput.fileType,
+      detectedFormat: output.detectedFormat,
+      parserTier: output.parserTier,
+      status: 'accepted',
+      isAnchor: true,
+      rowCount: output.importKind === 'holdings' ? mappedHoldings.length : mappedTxs.length,
+      dedupedCount: 0,
+      dateRange: computeDateRange(mappedTxs),
+      uploadedAt: now,
+    };
 
     const nextImport: ActiveImport = {
       id: importId,
@@ -129,6 +378,11 @@ export function App() {
       parserTier: output.parserTier,
       status: output.status,
       accountIds: persistedAccountIds,
+      anchorHasAccountNumber: anchorProfile.hasAccountNumber,
+      anchorAccountKey: anchorProfile.accountKey,
+      anchorAccountCount: anchorProfile.accountCount,
+      dedupedCount: 0,
+      files: [anchorFileSummary],
       warnings: output.warnings,
       summaryTable: output.summaryTable,
       rawSheets: parsedInput.sheets.length > 0 ? parsedInput.sheets : undefined,
@@ -139,7 +393,7 @@ export function App() {
       activeImport: nextImport,
       transactions: mappedTxs,
       holdings: mappedHoldings,
-      skippedRows: output.skippedRows,
+      skippedRows: taggedSkipped,
     });
 
     const refreshedAccounts = await getAllAccounts();
@@ -147,30 +401,57 @@ export function App() {
     setActiveImport(nextImport);
     setTransactions(mappedTxs);
     setHoldings(mappedHoldings);
-    setSkippedRows(output.skippedRows);
+    setSkippedRows(taggedSkipped);
 
     if (output.status === 'needs_mapping') {
+      setPendingBatchFiles(remainingFiles);
       setView('mapper');
-      showToast('Unrecognized headers — opened Interactive Column Mapper');
+      showToast(
+        remainingFiles.length > 0
+          ? `Map "${parsedInput.filename}" first — ${remainingFiles.length} queued file(s) will use this mapping`
+          : 'Unrecognized headers — opened Interactive Column Mapper'
+      );
+      return;
+    }
+
+    setPendingBatchFiles([]);
+    setView('preview');
+
+    if (remainingFiles.length > 0) {
+      const batchRes = await appendFilesToWorkspace(
+        nextImport,
+        mappedTxs,
+        mappedHoldings,
+        taggedSkipped,
+        remainingFiles,
+        availableTemplates,
+        forcedTemplateForRemaining
+      );
+      const parts = [`Loaded ${1 + batchRes.acceptedFilesCount} file(s)`];
+      if (batchRes.addedDedupTotal > 0) parts.push(`${batchRes.addedDedupTotal} duplicates removed`);
+      if (batchRes.rejectedFilesCount > 0) parts.push(`${batchRes.rejectedFilesCount} incompatible`);
+      showToast(parts.join(' · '));
     } else {
-      setView('preview');
       showToast(`Loaded ${parsedInput.filename}`);
     }
   };
 
-  const handleFileSelected = async (file: File) => {
+  const handleFilesSelected = async (files: File[]) => {
+    if (files.length === 0) return;
     setIsLoading(true);
     setErrorMessage(null);
     try {
-      const buffer = await file.arrayBuffer();
-      const parsedInput = await readStatementBuffer(file.name, buffer);
+      const [firstFile, ...restFiles] = files;
+      const buffer = await firstFile.arrayBuffer();
+      const anchorHash = await computeBufferHash(buffer);
+      const parsedInput = await readStatementBuffer(firstFile.name, buffer);
       const importId = makeId('imp');
       const output = runParsingPipeline(parsedInput, {
         importId,
         config,
         savedTemplates: templates,
       });
-      await persistParseOutput(parsedInput, importId, output);
+      await persistAnchorAndBatch(parsedInput, anchorHash, importId, output, restFiles, templates);
     } catch (err: unknown) {
       setErrorMessage((err as Error).message || 'Failed to parse file.');
     } finally {
@@ -178,11 +459,41 @@ export function App() {
     }
   };
 
+  const handleAddMoreFiles = async (files: File[]) => {
+    if (!activeImport || files.length === 0) return;
+    setIsLoading(true);
+    try {
+      const res = await appendFilesToWorkspace(
+        activeImport,
+        transactions,
+        holdings,
+        skippedRows,
+        files,
+        templates
+      );
+      const parts: string[] = [];
+      if (res.acceptedFilesCount > 0) {
+        parts.push(`Added ${res.acceptedFilesCount} file(s) (+${res.addedTxTotal} txns)`);
+      }
+      if (res.addedDedupTotal > 0) {
+        parts.push(`${res.addedDedupTotal} duplicates auto-removed`);
+      }
+      if (res.rejectedFilesCount > 0) {
+        parts.push(`${res.rejectedFilesCount} incompatible file(s) rejected`);
+      }
+      showToast(parts.join(' · ') || 'No new transactions added');
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   const handleApplyColumnMapping = async (tpl: MappingTemplate, saveForReuse: boolean) => {
     if (!activeImport || !activeImport.rawSheets) return;
+    let nextTemplates = templates;
     if (saveForReuse) {
       await saveTemplate(tpl);
-      setTemplates(await getAllTemplates());
+      nextTemplates = await getAllTemplates();
+      setTemplates(nextTemplates);
     }
     const parsedInput: ParsedFileInput = {
       filename: activeImport.filename,
@@ -194,10 +505,20 @@ export function App() {
     const output = parseWithTemplate(parsedInput, tpl, {
       importId,
       config,
-      savedTemplates: templates,
+      savedTemplates: nextTemplates,
     });
-    await persistParseOutput(parsedInput, importId, output);
-    if (saveForReuse) {
+    const anchorHash = activeImport.files?.[0]?.fileHash ?? `mapped-${Date.now()}`;
+    const queued = [...pendingBatchFiles];
+    await persistAnchorAndBatch(
+      parsedInput,
+      anchorHash,
+      importId,
+      output,
+      queued,
+      nextTemplates,
+      tpl
+    );
+    if (saveForReuse && queued.length === 0) {
       showToast(`Applied mapping & saved template "${tpl.name}"`);
     }
   };
@@ -208,6 +529,7 @@ export function App() {
     setTransactions([]);
     setHoldings([]);
     setSkippedRows([]);
+    setPendingBatchFiles([]);
     setErrorMessage(null);
     setView('upload');
     showToast('Workspace cleared — ready for a new import');
@@ -282,9 +604,7 @@ export function App() {
 
   const navBtnClass = (v: ViewName) =>
     `px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer flex items-center gap-1.5 ${
-      view === v
-        ? 'bg-indigo-600 text-white'
-        : 'text-slate-400 hover:text-slate-100'
+      view === v ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-100'
     }`;
 
   return (
@@ -359,7 +679,7 @@ export function App() {
             config={config}
             isLoading={isLoading}
             errorMessage={errorMessage}
-            onFileSelected={handleFileSelected}
+            onFilesSelected={handleFilesSelected}
             onOpenConfig={() => setView('config')}
           />
         )}
@@ -380,6 +700,8 @@ export function App() {
             holdings={holdings}
             skippedRows={skippedRows}
             config={config}
+            isAddingFiles={isLoading}
+            onAddFiles={handleAddMoreFiles}
             onUpdateAccount={handleUpdateAccount}
             onUpdateTransaction={handleUpdateTransaction}
             onBulkToggleTransactions={handleBulkToggleTransactions}

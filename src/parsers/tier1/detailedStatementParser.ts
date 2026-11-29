@@ -9,6 +9,7 @@ import {
   buildNormalizedAccountKey,
   checkBalanceContinuity,
   derivePayee,
+  hasDetectedAccountNumber,
   inferDateOrderFromSamples,
   makeId,
   matchSkipPattern,
@@ -214,9 +215,10 @@ function parseBankStatementPdf(input: ParsedFileInput, ctx: ParseContext): Parse
   let accountNum = 'PDF-Account';
   let currency = ctx.config.currency;
   const fullText = pages.map((p) => p.items.map((it) => it.str).join(' ')).join(' ');
-  const acctMatch = /(?:Account\s*no\.?|Saving\s*Account\s*no\.?|A\/c\s*No\.?)\s*:?\s*([X*\d]{6,})/i.exec(fullText);
+  const acctMatch =
+    /(?:Account\s*no\.?|Saving\s*Account\s*no\.?|A\/c\s*No\.?|A\/c)\s*:?\s*([X*\d]{6,})/i.exec(fullText);
   if (acctMatch) accountNum = acctMatch[1];
-  const currMatch = /\bin\s+(INR|USD|EUR|GBP)\b/i.exec(fullText);
+  const currMatch = /(?:\bin\s+|ACCOUNT DETAILS\s*-\s*)(INR|USD|EUR|GBP)\b/i.exec(fullText);
   if (currMatch) currency = currMatch[1].toUpperCase();
 
   const masked = accountNum.length > 4 ? `XXXX${accountNum.slice(-4)}` : accountNum;
@@ -415,16 +417,21 @@ function parseBankStatementPdf(input: ParsedFileInput, ctx: ParseContext): Parse
 
   checkBalanceContinuity(transactions);
 
+  const hasValidAccount = hasDetectedAccountNumber(accountNum);
+
   return {
-    importKind: transactions.length > 0 ? 'transactions' : 'summary_only',
+    importKind: transactions.length > 0 || hasValidAccount ? 'transactions' : 'summary_only',
     detectedFormat: 'Bank Statement PDF',
     parserTier: 'tier1',
     status: transactions.length > 0 ? 'parsed' : 'no_transactions',
-    accounts: transactions.length > 0 ? [accountDraft] : [],
+    accounts: transactions.length > 0 || hasValidAccount ? [accountDraft] : [],
     transactions,
     holdings: [],
     skippedRows,
-    warnings,
+    warnings:
+      transactions.length === 0 && hasValidAccount
+        ? ['No transactions recorded in this PDF statement period.']
+        : warnings,
   };
 }
 
@@ -440,6 +447,13 @@ export const detailedStatementParser: StatementParser = {
         (text.includes('withdrawal') || text.includes('deposit'))
       ) {
         return 0.94;
+      }
+      // 0-transaction monthly bank statement PDF (omits transaction table, retains Summary + Account Details)
+      if (
+        (text.includes('summary of accounts') || text.includes('statement summary')) &&
+        text.includes('account details')
+      ) {
+        return 0.9;
       }
       return 0;
     }
